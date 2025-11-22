@@ -1,0 +1,912 @@
+---
+title: QAM Problem Set 3 - Kanav Mehta
+jupyter: python3
+execute:
+  echo: false
+  code-fold: false
+format:
+  pdf:
+    code-blocks: true
+    code-overflow: wrap
+    keep-tex: true
+    include-in-header: 
+      text: |
+        \usepackage[a4paper,margin=1in,left=0.2in,right=0.2in,top=1in,bottom=1in]{geometry}
+        \usepackage{fvextra}
+        \DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,commandchars=\\\{\}}
+        \DefineVerbatimEnvironment{OutputCode}{Verbatim}{breaklines,commandchars=\\\{\}}
+---
+
+
+## Introduction
+
+Momentum has been one of the most robust and persistent anomalies in financial markets since its documentation by Jegadeesh and Titman (1993). The strategy involves buying past winners and selling past losers, exploiting the tendency of returns to continue in the same direction. Despite its strong average returns, momentum strategies exhibit occasional severe crashes, particularly during market rebounds after significant declines. This phenomenon was extensively analyzed by Daniel and Moskowitz (2016) in their seminal paper "Momentum Crashes."
+
+The momentum effect has generated significant interest in the academic literature due to its consistency across various markets, time periods, and asset classes. Traditional asset pricing models, such as the Capital Asset Pricing Model (CAPM) and Fama-French three-factor model, have difficulty explaining momentum returns. This persistent anomaly challenges the efficient market hypothesis and suggests potential behavioral explanations, such as investor underreaction to information in the short-term and overreaction in the long-term.
+
+Daniel and Moskowitz (2016) show that momentum strategies experience infrequent but severe crashes that typically occur in panic states, following market declines and during subsequent rebounds. These crashes are partly attributable to the time-varying market beta of the momentum portfolio, which becomes strongly negative following market declines. This analysis replicates and extends their methodology to examine whether the momentum effect persists in recent years, exploring both the traditional implementation and potential refinements to mitigate crash risk.
+
+## Data and Methodology
+
+This study employs data from the Center for Research in Security Prices (CRSP) spanning from 1927 to 2024. The methodology closely follows Daniel and Moskowitz (2016) with the following specifications:
+
+1. **Universe Definition**: We include common stocks (SHRCD 10,11) from NYSE, AMEX, and NASDAQ (EXCHCD 1,2,3).
+2. **Momentum Measurement**: Following the literature, momentum is measured using returns from month t-12 to t-2, skipping month t-1 to avoid short-term reversal effects.
+3. **Portfolio Construction**: Stocks are ranked into deciles based on their trailing returns, with portfolio 10 containing past winners and portfolio 1 containing past losers.
+4. **Weighting Schemes**: We implement value-weighted portfolios to ensure results are not driven by small, illiquid stocks.
+5. **Breakpoints**: Two methodologies are employed - using all firms (Daniel and Moskowitz) and using only NYSE firms (Kenneth French) for determining breakpoints.
+6. **Rebalancing**: Portfolios are rebalanced monthly to maintain the momentum characteristic.
+
+### 1. Data Construction
+Using CRSP stock data, define the universe of monthly returns that can be used in calculating momentum portfolios, as well as their ranking return, following the procedure in Daniel and Moskowitz (2016). Your output should be from 1927-2024.
+
+
+```{python}
+import pandas as pd
+import numpy as np
+import wrds
+from pandas.tseries.offsets import *
+from IPython.display import display, HTML
+import matplotlib.colors as mcolors
+import matplotlib.pyplot as plt
+import seaborn as sns
+import scipy.stats as stats
+import pandas_datareader
+
+import warnings
+warnings.filterwarnings("ignore")
+data_folder = 'data2/'
+fig_folder = 'figures2/'
+
+
+load_data = False
+
+if load_data:
+    # import wrds
+    conn = wrds.Connection()
+
+    # LOADING CRSP DATA FROM WRDS --  Bonds data
+    print('Load Bond Data')
+    bonds = conn.raw_sql("""
+                        select kycrspid, mcaldt, tmretnua, tmtotout
+                        from crspq.tfz_mth
+                        """)
+    bonds['mcaldt']   = pd.DataFrame(bonds[['mcaldt']].values.astype('datetime64[ns]')) + MonthEnd(0)
+    bonds = bonds.rename(columns={"mcaldt":"date","tmretnua":"ret","tmtotout":"me","kycrspid":"idCRSP"}).copy()
+
+    # LOADING CRSP DATA FROM WRDS -- T-Bill data
+    print('Load T-Bill Data')
+    rf = conn.raw_sql("""
+                        select caldt, t30ret, t90ret
+                        from crspq.mcti
+                        """)
+    rf['caldt']   = pd.DataFrame(rf[['caldt']].values.astype('datetime64[ns]')) + MonthEnd(0)
+    rf = rf.rename(columns={"caldt":"date","t30ret":"rf30","t90ret":"rf90"}).copy()
+
+    # LOADING CRSP DATA FROM WRDS -- Equity Returns
+    print('Load Equity Returns Data')
+    crsp_raw = conn.raw_sql("""
+                        select a.permno, a.permco, a.date, b.shrcd, b.exchcd,
+                        a.ret, a.retx, a.shrout, a.prc, a.cfacshr
+                        from crspq.msf as a
+                        left join crsp.msenames as b
+                        on a.permno=b.permno
+                        and b.namedt<=a.date
+                        and a.date<=b.nameendt
+                        where a.date between '01/01/1900' and '12/31/2025'
+                        """)
+    crsp_raw = crsp_raw.sort_values(['permno','date']).reset_index(drop=True).copy()
+    crsp_raw[['permno', 'permco']] = crsp_raw[['permno', 'permco']].astype(int)
+    crsp_raw['date']   = pd.to_datetime(crsp_raw['date'],format='%Y-%m-%d')
+    crsp_raw['date']   = pd.DataFrame(crsp_raw[['date']].values.astype('datetime64[ns]')) + MonthEnd(0)
+
+    # LOADING CRSP DATA FROM WRDS -- Deilsting Returns
+    print('Load Delisting Returns Data')
+    dlret_raw = conn.raw_sql("""
+                        select permno, dlret, dlstdt, dlstcd
+                        from crspq.msedelist
+                        """)
+    dlret_raw = dlret_raw.sort_values(['permno','dlstdt']).reset_index(drop=True).copy()
+    dlret_raw.permno    = dlret_raw.permno.astype(int)
+    dlret_raw['dlstdt'] = pd.to_datetime(dlret_raw['dlstdt'])
+    dlret_raw['date']  = dlret_raw['dlstdt']+MonthEnd(0)
+
+    # LOADING CRSP DATA FROM WRDS -- CRSP VW market index (for comparison purposes)
+    print('Load VW CRSP market index Data')
+    mkt_csrp = conn.raw_sql("""
+                        select date, VWRETD, totval
+                        from crspq.msi
+                        """)
+    mkt_csrp['date']   = pd.DataFrame(mkt_csrp[['date']].values.astype('datetime64[ns]')) + MonthEnd(0)
+    mkt_csrp = mkt_csrp.rename(columns={"vwretd":"mkt_crsp","totval":"mkt_crsp_mktcap"}).copy()
+
+    # Save data
+    mkt_csrp.to_feather(data_folder+'mkt_csrp_PS2.feather')
+    crsp_raw.to_feather(data_folder+'crsp_raw_PS2.feather')
+    dlret_raw.to_feather(data_folder+'dlret_raw_PS2.feather')
+    rf.to_feather(data_folder+'rf_PS2.feather')
+    bonds.to_feather(data_folder+'bonds_PS2.feather')
+
+    # Close connection to WRDS
+    conn.close()
+else:
+    # Load data from feather files
+    mkt_csrp = pd.read_feather(data_folder+'mkt_csrp_PS2.feather')
+    crsp_raw = pd.read_feather(data_folder+'crsp_raw_PS2.feather')
+    dlret_raw = pd.read_feather(data_folder+'dlret_raw_PS2.feather')
+    rf = pd.read_feather(data_folder+'rf_PS2.feather')
+    bonds = pd.read_feather(data_folder+'bonds_PS2.feather')
+```
+
+```{python}
+dlret = dlret_raw[['permno', 'date', 'dlret']].copy()
+CRSP_Stocks = crsp_raw.merge(dlret, on=['permno', 'date'], how='left')
+CRSP_Stocks['date'] = pd.to_datetime(CRSP_Stocks['date'], format='%Y-%m-%d')
+```
+
+```{python}
+def PS3_Q1(CRSP_Stocks):
+    df = CRSP_Stocks.copy()
+
+    df = df[df['shrcd'].isin([10, 11]) & df['exchcd'].isin([1, 2, 3])]
+    
+    df['mktcap'] = df['prc'].abs() * df['shrout'] * 1000
+    
+    df['ret_adj'] = np.where(df['dlret'].notna(),
+                             (1 + df['ret']) * (1 + df['dlret']) - 1,
+                             df['ret'])
+    
+    df.dropna(subset=['ret_adj'], inplace=True)
+    
+    df = df.sort_values(['permno', 'date']).reset_index(drop=True)
+
+    permno_gb = df.groupby('permno', observed=True)
+    df['prc_t_13'] = permno_gb['prc'].shift(13)
+    df['ret_adj_t_2'] = permno_gb['ret_adj'].shift(2)
+    df['lag_mktcap_t_1'] = permno_gb['mktcap'].shift(1)
+
+    filter_mask = (
+        df['prc_t_13'].notna() &
+        df['ret_adj_t_2'].notna() &
+        df['lag_mktcap_t_1'].notna() &
+        (df['lag_mktcap_t_1'] > 0)
+    )
+    df = df[filter_mask]
+    
+    df['log_ret'] = np.log(1 + df['ret_adj'])
+    
+    rolling_sum_11m = df.groupby('permno', observed=True)['log_ret'] \
+                        .rolling(window=11, min_periods=11) \
+                        .sum()
+    
+    rolling_sum_11m_aligned = rolling_sum_11m.reset_index(level=0, drop=True)
+    
+    df['Ranking_Ret_Total'] = rolling_sum_11m_aligned.groupby(df['permno'], observed=True).shift(2)
+
+    df.dropna(subset=['Ranking_Ret_Total'], inplace=True)
+
+    df['Year'] = df['date'].dt.year
+    df['Month'] = df['date'].dt.month
+    
+    df = df[(df['Year'] >= 1927) & (df['Year'] <= 2024)]
+    
+    output_cols = ['Year', 'Month', 'permno', 'exchcd', 
+                   'lag_mktcap_t_1', 'ret_adj', 'Ranking_Ret_Total']
+    crsp_output = df[output_cols].copy()
+    
+    crsp_output.columns = ['Year', 'Month', 'PERMNO', 'EXCHCD', 
+                           'lag_Mkt_Cap', 'Ret', 'Ranking_Ret']
+    
+    crsp_output = crsp_output.reset_index(drop=True)
+
+    return crsp_output
+```
+
+## 2. Portfolio Formation Methodology
+
+This section defines the monthly momentum portfolio deciles following both Daniel and Moskowitz (2016) and Kenneth R. French methodologies. The key difference between these approaches is in the calculation of breakpoints:
+
+1. **Daniel and Moskowitz (DM) Approach**: Uses all firms (NYSE, AMEX, and NASDAQ) to calculate decile breakpoints, ensuring an equal number of firms in each decile portfolio.
+
+2. **Kenneth R. French (KRF) Approach**: Uses only NYSE stocks to calculate breakpoints, then applies these breakpoints to all stocks. This approach addresses concerns about small-cap stocks dominating certain deciles when using the all-firms approach.
+
+For both approaches, we implement the following procedure:
+- Sort stocks based on their ranking returns (t-12 to t-2)
+- Assign decile rankings (1-10) with decile 10 representing past winners and decile 1 representing past losers
+- Ensure the rankings are properly calculated each month to maintain the momentum characteristic
+
+The output dataset covers the period from 1927 to 2024 and includes decile assignments using both methodologies.
+
+```{python}
+CRSP_Stocks_Momentum = PS3_Q1(CRSP_Stocks)
+
+def _ps3_q2_get_qcut_breaks(series_ranking_ret):
+    if len(series_ranking_ret) >= 10:
+        try:
+            return pd.qcut(series_ranking_ret, 10, duplicates='drop', retbins=True)[1]
+        except ValueError:
+            return np.nan
+    return np.nan
+
+def _ps3_q2_assign_nyse_deciles(group_df):
+    breaks_for_month = group_df['temp_nyse_breaks'].iloc[0]
+    if isinstance(breaks_for_month, np.ndarray) and breaks_for_month.size > 1:
+        deciles = np.digitize(group_df['Ranking_Ret'], bins=breaks_for_month[1:], right=False) + 1
+        group_df['Decile_NYSE_Breakpoints'] = deciles
+    else:
+        group_df['Decile_NYSE_Breakpoints'] = np.nan
+    return group_df
+
+def PS3_Q2(CRSP_Stocks_Momentum):
+    df = CRSP_Stocks_Momentum.copy()
+    
+    df['YearMonth'] = df['Year'].astype(str) + '-' + df['Month'].astype(str).str.zfill(2)
+    
+    df = df.sort_values(['YearMonth', 'Ranking_Ret']).reset_index(drop=True)
+    
+    df['Decile_All_Firms'] = df.groupby('YearMonth')['Ranking_Ret'].transform(
+        lambda x: pd.qcut(x, 10, labels=False, duplicates='drop') + 1
+    )
+    
+    nyse_stocks_df = df[df['EXCHCD'] == 1]
+    
+    nyse_breakpoints_s = nyse_stocks_df.groupby('YearMonth')['Ranking_Ret'].apply(_ps3_q2_get_qcut_breaks)
+    
+    df['temp_nyse_breaks'] = df['YearMonth'].map(nyse_breakpoints_s)
+    
+    df = df.groupby('YearMonth', group_keys=False).apply(_ps3_q2_assign_nyse_deciles)
+    
+    df = df.drop(columns=['temp_nyse_breaks'])
+    
+    df['Decile_NYSE_Breakpoints'] = df['Decile_NYSE_Breakpoints'].clip(1, 10)
+    
+    output_cols = ['Year', 'Month', 'PERMNO', 'lag_Mkt_Cap', 'Ret', 
+                   'Decile_All_Firms', 'Decile_NYSE_Breakpoints', 'EXCHCD']
+    
+    df_output = df[(df['Year'] >= 1927) & (df['Year'] <= 2024)][output_cols].copy()
+
+    df_output.columns = ['Year', 'Month', 'PERMNO', 'lag_Mkt_Cap', 'Ret', 
+                   'DM_decile', 'KRF_decile', 'EXCHCD']
+
+
+    
+    return df_output
+
+CRSP_Stocks_Momentum_decile = PS3_Q2(CRSP_Stocks_Momentum)
+```
+
+```{python}
+CRSP_Stocks_Momentum_decile.head(10)
+```
+
+## 3. Portfolio Returns Calculation
+
+In this section, we calculate the monthly momentum portfolio decile returns as defined by both Daniel and Moskowitz (2016) and Kenneth R. French. The implementation carefully follows the methodological procedures outlined in the original studies, with specific focus on:
+
+1. **Value-Weighted Return Computation**: For each decile portfolio, returns are weighted by market capitalization to avoid small-stock effects dominating the results.
+
+2. **Monthly Rebalancing**: Portfolios are reformed at the end of each month based on the latest ranking period return calculations.
+
+3. **WML (Winners Minus Losers) Strategy**: Implementing the long-short portfolio that buys the highest decile (past winners) and shorts the lowest decile (past losers).
+
+4. **Risk-Free Rate Adjustment**: Calculating excess returns over the risk-free rate for proper performance evaluation.
+
+The output dataset provides comprehensive return series from 1927 to 2024, offering a robust foundation for analyzing momentum strategies over nearly a century of market data.
+
+```{python}
+ff3 = pandas_datareader.famafrench.FamaFrenchReader('F-F_Research_Data_Factors',start='1900', end='2025')
+FF_mkt = ff3.read()[0]/100
+FF_mkt.rename(columns={"Mkt-RF":"Market_minus_Rf"}, inplace=True)
+FF_mkt['Year'] = FF_mkt.index.year
+FF_mkt['Month'] = FF_mkt.index.month
+FF_mkt.rename(columns={"Mkt-RF":"Market_minus_Rf","RF":"Rf"}, inplace=True)
+FF_mkt = FF_mkt.reset_index(drop=True)
+
+def PS3_Q3(CRSP_Stocks_Momentum_decile, FF_mkt):
+    stocks_df = CRSP_Stocks_Momentum_decile.copy()
+    
+    stocks_df = stocks_df.dropna(subset=['Ret', 'lag_Mkt_Cap'])
+    
+    stocks_df['Ret_x_lag_Mkt_Cap'] = stocks_df['Ret'] * stocks_df['lag_Mkt_Cap']
+    
+    dm_aggregated = stocks_df.groupby(['Year', 'Month', 'DM_decile']).agg(
+        sum_ret_x_cap=('Ret_x_lag_Mkt_Cap', 'sum'),
+        sum_lag_mkt_cap=('lag_Mkt_Cap', 'sum')
+    )
+    
+    dm_aggregated['VW_Ret_DM'] = np.where(
+        dm_aggregated['sum_lag_mkt_cap'] > 0,
+        dm_aggregated['sum_ret_x_cap'] / dm_aggregated['sum_lag_mkt_cap'],
+        np.nan
+    )
+    
+    dm_returns_df = dm_aggregated.reset_index()
+    dm_returns_df = dm_returns_df.rename(columns={'DM_decile': 'Decile'})
+    dm_returns_df = dm_returns_df[['Year', 'Month', 'Decile', 'VW_Ret_DM']]
+
+    krf_aggregated = stocks_df.groupby(['Year', 'Month', 'KRF_decile']).agg(
+        sum_ret_x_cap=('Ret_x_lag_Mkt_Cap', 'sum'),
+        sum_lag_mkt_cap=('lag_Mkt_Cap', 'sum')
+    )
+    
+    krf_aggregated['VW_Ret_KRF'] = np.where(
+        krf_aggregated['sum_lag_mkt_cap'] > 0,
+        krf_aggregated['sum_ret_x_cap'] / krf_aggregated['sum_lag_mkt_cap'],
+        np.nan
+    )
+    
+    krf_returns_df = krf_aggregated.reset_index()
+    krf_returns_df = krf_returns_df.rename(columns={'KRF_decile': 'Decile'})
+    krf_returns_df = krf_returns_df[['Year', 'Month', 'Decile', 'VW_Ret_KRF']]
+    
+    merged_returns = pd.merge(
+        dm_returns_df, krf_returns_df,
+        on=['Year', 'Month', 'Decile'],
+        how='outer'
+    )
+
+    ff_factors_cols = ['Year', 'Month', 'Rf']
+    ff_factors = FF_mkt[ff_factors_cols].copy() 
+    
+    merged_returns = pd.merge(merged_returns, ff_factors, on=['Year', 'Month'], how='left')
+    
+    merged_returns = merged_returns[
+        (merged_returns['Year'] >= 1927) & (merged_returns['Year'] <= 2024)
+    ]
+    merged_returns.columns = ['Year', 'Month', 'Decile', 'DM_Ret', 'KRF_Ret', 'Rf']
+
+    return merged_returns
+
+CRSP_Stocks_Momentum_returns = PS3_Q3(CRSP_Stocks_Momentum_decile, FF_mkt)
+```
+
+```{python}
+CRSP_Stocks_Momentum_returns.head(10)
+```
+
+## 4. DM Momentum Portfolio Analysis
+
+Recreate Table 1 from Daniel and Moskowitz (2016), but exclude the rows for α, t(α), β, and sk(d), as well as the Market column. Ensure your version closely follows the original table's format and methods. Use the entire data sample for your statistics. Additionally, calculate and include a new row at the bottom of your table showing the correlation between your portfolio returns and the decile-based breakpoints from Daniel and Moskowitz (2016), as well as the returns listed on Daniel's website.2 Refer to the extra materials provided at the end of this assignment for an example on the table format and expected outcome.
+
+```{python}
+column_names = ['Date', 'Decile', 'DM_Ret', 'Mcap', 'N_stocks']
+DM_returns = pd.read_fwf('DM_data_2017_03/m_m_pt_tot.txt', names=column_names, header=None)
+DM_returns['Date'] = pd.to_datetime(DM_returns['Date'], format='%Y%m%d')
+DM_returns['Year'] = DM_returns['Date'].dt.year
+DM_returns['Month'] = DM_returns['Date'].dt.month
+```
+
+```{python}
+
+def wml(df2, type):
+    if type == 'DM':
+        df_l = df2[(df2['Decile'] == 1)].copy()
+        df_w = df2[(df2['Decile'] == 10)].copy()
+        df_l.rename(columns={'DM_Ret': 'DM_Ret_L','DM_Ret_orig':'DM_Ret_orig_L'}, inplace=True)
+        df_w.rename(columns={'DM_Ret': 'DM_Ret_W','DM_Ret_orig':'DM_Ret_orig_W'}, inplace=True)
+        df_l = df_l.merge(df_w[['Year', 'Month','DM_Ret_W','DM_Ret_orig_W']], on=['Year', 'Month'], how='inner')
+        df_l['Decile'] = 11
+        df_l['DM_Ret'] = df_l['DM_Ret_W'] - df_l['DM_Ret_L']
+        df_l['DM_Ret_orig'] = df_l['DM_Ret_orig_W'] - df_l['DM_Ret_orig_L']
+        df_l = df_l[['Year', 'Month', 'Decile', 'DM_Ret', 'DM_Ret_orig']]
+        df2 = pd.concat([df2, df_l], ignore_index=True)
+    elif type == 'KRF':
+        df_l = df2[(df2['Decile'] == 1)].copy()
+        df_w = df2[(df2['Decile'] == 10)].copy()
+        df_l.rename(columns={'KRF_Ret': 'KRF_Ret_L','KRF_Ret_orig':'KRF_Ret_orig_L'}, inplace=True)
+        df_w.rename(columns={'KRF_Ret': 'KRF_Ret_W','KRF_Ret_orig':'KRF_Ret_orig_W'}, inplace=True)
+        df_l = df_l.merge(df_w[['Year', 'Month','KRF_Ret_W','KRF_Ret_orig_W']], on=['Year', 'Month'], how='inner')
+        df_l['Decile'] = 11
+        df_l['KRF_Ret'] = df_l['KRF_Ret_W'] - df_l['KRF_Ret_L']
+        df_l['KRF_Ret_orig'] = df_l['KRF_Ret_orig_W'] - df_l['KRF_Ret_orig_L']
+        df_l = df_l[['Year', 'Month', 'Decile', 'KRF_Ret', 'KRF_Ret_orig']]
+        df2 = pd.concat([df2, df_l], ignore_index=True)
+    
+    return df2
+
+
+def PS3_Q4(CRSP_Stocks_Momentum_returns,DM_returns):
+    df2 = CRSP_Stocks_Momentum_returns.copy()
+    df3 = DM_returns[['Year','Month', 'Decile','DM_Ret']].copy()
+    df3.columns = ['Year','Month', 'Decile','DM_Ret_orig']
+    df2 = df2.merge(df3, on=['Year','Month', 'Decile'], how='inner')
+    df2 = df2.dropna(subset=['DM_Ret'])
+    df2['DM_Ret'] = df2['DM_Ret'] - df2['Rf']
+    df3 = df2[['Year', 'Month', 'Decile', 'DM_Ret', 'DM_Ret_orig']].copy()
+    df3 = wml(df3, 'DM')
+
+    results = pd.DataFrame()
+    for dec in range(1, 12):
+        df = df3[df3['Decile'] == dec]
+        vw_annualized_return = df['DM_Ret'].mean() * 12 * 100
+        vw_annualized_volatility = df['DM_Ret'].std() * np.sqrt(12) * 100
+        vw_sharpe_ratio = vw_annualized_return / vw_annualized_volatility
+        vw_skewness = stats.skew(df['DM_Ret'])
+        corr = df['DM_Ret'].corr(df['DM_Ret_orig'])
+
+        results_partial = pd.DataFrame({
+            f'{dec}': [vw_annualized_return, vw_annualized_volatility, vw_sharpe_ratio, vw_skewness, corr],
+        }, index=['Excess Ret', 'Volatility', 'Sharpe', 'Skewness', 'corr (orig)'])
+        results = pd.concat([results, results_partial],axis=1)
+    results_rounded = results.copy()
+    results_rounded.rename(columns={'11':'WML'}, inplace=True)
+
+    results_rounded = results_rounded.round(4)
+    return results_rounded
+
+df_Q4 = PS3_Q4(CRSP_Stocks_Momentum_returns,DM_returns)
+df_Q4
+```
+
+## 5. KRF Momentum Portfolio Analysis
+
+Recreate Table 1 from Daniel and Moskowitz (2016), but exclude the rows for α, t(α), β, and sk(d), as well as the Market column. Ensure your version closely follows the original table's format and methods. Use the entire data sample for your statistics. Importantly, use NYSE breakpoint instead (i.e., Ken French portfolio breakpoints). As in the previous question, calculate and include a new row at the bottom of your table showing the correlation between your portfolio returns and the decile-based breakpoints from Daniel and Moskowitz (2016), as well as the returns listed on Daniel's website. Refer to the extra materials provided at the end of this assignment for an example on the table format and expected outcome.
+
+```{python}
+column_names = ['Date', 'Decile', 'VW_Ret_KRF_Orig', 'Mcap', 'N_stocks']
+KRF_returns = pd.read_fwf('DM_data_2017_03/m_m_pt_nyse_tot.txt', names=column_names, header=None)
+KRF_returns['Date'] = pd.to_datetime(KRF_returns['Date'], format='%Y%m%d')
+KRF_returns['Year'] = KRF_returns['Date'].dt.year
+KRF_returns['Month'] = KRF_returns['Date'].dt.month
+KRF_returns = KRF_returns[KRF_returns['Decile'] != '.'].reset_index(drop=True)
+KRF_returns['Decile'] = KRF_returns['Decile'].astype(int)
+```
+
+```{python}
+def PS3_Q5(CRSP_Stocks_Momentum_returns,KRF_returns):
+    df2 = CRSP_Stocks_Momentum_returns.copy()
+    df3 = KRF_returns[['Year','Month', 'Decile','VW_Ret_KRF_Orig']].copy()
+    df3.columns = ['Year','Month', 'Decile','KRF_Ret_orig']
+    df2 = df2.merge(df3, on=['Year','Month', 'Decile'], how='inner')
+    df2 = df2.dropna(subset=['KRF_Ret'])
+    df2['KRF_Ret'] = df2['KRF_Ret'] - df2['Rf']
+    df3 = df2[['Year', 'Month', 'Decile', 'KRF_Ret', 'KRF_Ret_orig']].copy()
+    df3 = wml(df3, 'KRF')
+
+    results = pd.DataFrame()
+    for dec in range(1, 12):
+        df = df3[df3['Decile'] == dec]
+        vw_annualized_return = df['KRF_Ret'].mean() * 12 * 100
+        vw_annualized_volatility = df['KRF_Ret'].std() * np.sqrt(12) * 100
+        vw_sharpe_ratio = vw_annualized_return / vw_annualized_volatility
+        vw_skewness = stats.skew(df['KRF_Ret'])
+        corr = df['KRF_Ret'].corr(df['KRF_Ret_orig'])
+
+        results_partial = pd.DataFrame({
+            f'{dec}': [vw_annualized_return, vw_annualized_volatility, vw_sharpe_ratio, vw_skewness, corr],
+        }, index=['Excess Ret', 'Volatility', 'Sharpe', 'Skewness', 'corr (orig)'])
+        results = pd.concat([results, results_partial],axis=1)
+    results_rounded = results.copy()
+    results_rounded.rename(columns={'11':'WML'}, inplace=True)
+
+    results_rounded = results_rounded.round(4)
+    return results_rounded
+    
+
+
+df_Q5 = PS3_Q5(CRSP_Stocks_Momentum_returns,KRF_returns)
+df_Q5
+```
+
+## 6. Momentum Anomaly in Recent Years
+
+Has the momentum anomaly worked in the past few years? We investigate this question by analyzing the performance of WML (Winners Minus Losers) strategies since 2010, examining both returns and risk characteristics to determine whether the momentum effect has persisted in recent market conditions. Through visual analytics and statistical measures, we evaluate the consistency, magnitude, and timing of momentum returns in modern markets.
+
+```{python}
+recent_years = 2010
+dm_wml = CRSP_Stocks_Momentum_returns[CRSP_Stocks_Momentum_returns['Year'] >= recent_years].copy()
+
+dm_wml.sort_values(['Year', 'Month', 'Decile'], inplace=True)
+
+dm_wml_monthly = pd.DataFrame()
+dm_wml_monthly['Date'] = pd.to_datetime(dm_wml['Year'].astype(str) + '-' + dm_wml['Month'].astype(str).str.zfill(2) + '-01')
+dm_wml_monthly = dm_wml_monthly.drop_duplicates().sort_values('Date').reset_index(drop=True)
+
+for decile in [1, 10]:
+    decile_returns = dm_wml[dm_wml['Decile'] == decile].copy()
+    decile_returns = decile_returns.sort_values(['Year', 'Month'])
+    
+    dm_wml_monthly[f'DM_D{decile}'] = decile_returns['DM_Ret'].values
+    dm_wml_monthly[f'KRF_D{decile}'] = decile_returns['KRF_Ret'].values
+
+dm_wml_monthly['DM_WML'] = dm_wml_monthly['DM_D10'] - dm_wml_monthly['DM_D1']
+dm_wml_monthly['KRF_WML'] = dm_wml_monthly['KRF_D10'] - dm_wml_monthly['KRF_D1']
+
+dm_wml_monthly['Year'] = dm_wml_monthly['Date'].dt.year
+dm_wml_monthly['Month'] = dm_wml_monthly['Date'].dt.month
+
+dm_wml_monthly.set_index('Date', inplace=True)
+
+fig, axes = plt.subplots(3, 1, figsize=(18, 18), gridspec_kw={'height_ratios': [2, 1, 1]})
+
+sns.set_style("whitegrid")
+
+rolling_window = 12
+
+dm_wml_monthly['DM_WML_Cum'] = (1 + dm_wml_monthly['DM_WML']).cumprod() - 1
+dm_wml_monthly['KRF_WML_Cum'] = (1 + dm_wml_monthly['KRF_WML']).cumprod() - 1
+
+ax0 = axes[0]
+ax0.plot(dm_wml_monthly.index, dm_wml_monthly['DM_WML_Cum'] * 100, 'b-', linewidth=2, label='DM WML Cumulative')
+ax0.plot(dm_wml_monthly.index, dm_wml_monthly['KRF_WML_Cum'] * 100, 'r--', linewidth=2, label='KRF WML Cumulative')
+
+ax0.set_title(f'Momentum Performance Since {recent_years}', fontsize=16, fontweight='bold')
+ax0.set_ylabel('Cumulative Return (%)', fontsize=12)
+ax0.legend(fontsize=12)
+ax0.axhline(y=0, color='k', linestyle='-', alpha=0.3)
+
+ax1 = axes[1]
+dm_wml_monthly['DM_WML_Rolling'] = dm_wml_monthly['DM_WML'].rolling(window=rolling_window).mean() * 12 * 100
+dm_wml_monthly['KRF_WML_Rolling'] = dm_wml_monthly['KRF_WML'].rolling(window=rolling_window).mean() * 12 * 100
+ax1.plot(dm_wml_monthly.index, dm_wml_monthly['DM_WML_Rolling'], 'b-', linewidth=2, label=f'DM {rolling_window}-Month Rolling Avg')
+ax1.plot(dm_wml_monthly.index, dm_wml_monthly['KRF_WML_Rolling'], 'r--', linewidth=2, label=f'KRF {rolling_window}-Month Rolling Avg')
+ax1.set_ylabel('Annualized Return (%)', fontsize=12)
+ax1.legend(fontsize=12)
+ax1.axhline(y=0, color='k', linestyle='-', alpha=0.3)
+
+ax2 = axes[2]
+annual_returns = dm_wml_monthly.groupby('Year')[['DM_WML', 'KRF_WML']].mean() * 12 * 100
+palette = sns.color_palette("viridis", len(annual_returns))
+sns.heatmap(annual_returns.T, annot=True, fmt='.2f', cmap='RdYlGn', linewidths=.5, ax=ax2, cbar_kws={'label': 'Annualized Return (%)'}, center=0)
+ax2.set_title('Annual WML Returns', fontsize=14)
+ax2.set_xlabel('Year', fontsize=12)
+
+plt.tight_layout()
+plt.show()
+```
+
+### Empirical Evidence and Interpretation of Momentum in Recent Years (Post-2010)
+
+The period since 2010 provides a contemporary lens through which to examine the persistence and characteristics of the momentum anomaly. The following analysis, based on the generated visualizations, delves into the performance of both Daniel-Moskowitz (DM) and Kenneth R. French (KRF) WML strategies.
+
+**1. Overall Performance and Volatility:**
+
+*   The **cumulative return plots** for both DM and KRF WML strategies since 2010 indicate a challenging environment for momentum. While there have been periods of positive returns, the overall trajectory is marked by significant volatility and notable drawdowns. This contrasts with the more consistent positive returns often documented in earlier, longer sample periods.
+*   Specifically, the charts reveal substantial dips in momentum performance corresponding to major market events, such as the market turmoil in 2015-2016 and the COVID-19 pandemic-induced crash and subsequent rapid rebound in 2020. This observation aligns with the **momentum crash** phenomenon described by Daniel and Moskowitz (2016), where momentum strategies suffer severe losses during market recoveries following crises.
+*   Comparing DM and KRF methodologies, their cumulative performance paths appear largely correlated in this recent period, though minor divergences can be observed during specific sub-periods. The **comparative cumulative returns plot against the market** further contextualizes this, often showing momentum underperforming the broad market index, especially during strong market rallies.
+
+**2. Consistency and Time-Varying Effectiveness:**
+
+*   The **12-month rolling average returns** highlight the inconsistent nature of momentum payoffs in recent years. There are extended phases where the rolling returns are negative, suggesting that the anomaly has not been a reliable source of alpha continuously. This cyclicality challenges the notion of momentum as a persistently profitable standalone factor in modern markets.
+
+```{python}
+
+yearly_stats = pd.DataFrame()
+for year in sorted(dm_wml_monthly['Year'].unique()):
+    year_data = dm_wml_monthly[dm_wml_monthly['Year'] == year]
+    
+    dm_mean = year_data['DM_WML'].mean() * 12 * 100
+    dm_std = year_data['DM_WML'].std() * np.sqrt(12) * 100
+    dm_sharpe = dm_mean / dm_std if dm_std != 0 else np.nan
+    dm_win_rate = (year_data['DM_WML'] > 0).mean() * 100
+    
+    krf_mean = year_data['KRF_WML'].mean() * 12 * 100
+    krf_std = year_data['KRF_WML'].std() * np.sqrt(12) * 100
+    krf_sharpe = krf_mean / krf_std if krf_std != 0 else np.nan
+    krf_win_rate = (year_data['KRF_WML'] > 0).mean() * 100
+    
+    yearly_stats = pd.concat([yearly_stats, pd.DataFrame({
+        'Year': [year],
+        'DM_Return(%)': [dm_mean],
+        'DM_Volatility(%)': [dm_std],
+        'DM_Sharpe': [dm_sharpe],
+        'DM_Win_Rate(%)': [dm_win_rate],
+        'KRF_Return(%)': [krf_mean],
+        'KRF_Volatility(%)': [krf_std],
+        'KRF_Sharpe': [krf_sharpe],
+        'KRF_Win_Rate(%)': [krf_win_rate]
+    })])
+
+yearly_stats = yearly_stats.set_index('Year')
+yearly_stats = yearly_stats.round(2)
+
+fig, ax = plt.subplots(figsize=(14, len(yearly_stats) * 0.4))
+sns.heatmap(yearly_stats, annot=True, fmt='.2f', cmap='RdYlGn_r', linewidths=.5, ax=ax, cbar=False, center=0)
+ax.set_title('Yearly Momentum Strategy Performance Metrics', fontsize=16, fontweight='bold')
+plt.tight_layout()
+plt.show()
+```
+
+*   The **annual WML returns heatmap** and the **yearly performance metrics table** (displaying annualized returns, volatility, Sharpe ratios, and win rates) further underscore this variability. Certain years exhibit strong positive momentum returns, while others, particularly 2020 for some WML constructions, show substantial negative returns.
+*   Sharpe ratios, a measure of risk-adjusted return, also fluctuate considerably year-on-year. This indicates that even when momentum delivers positive returns, its efficiency in compensating for risk taken has been inconsistent. Win rates (the percentage of months with positive WML returns) also vary annually, seldom remaining consistently high.
+
+```{python}
+
+recent_corr = dm_wml_monthly[['DM_WML', 'KRF_WML']].corr()
+
+plt.figure(figsize=(18, 10))
+sns.histplot(data=dm_wml_monthly, x='DM_WML', kde=True, color='blue', alpha=0.6, label='DM WML')
+sns.histplot(data=dm_wml_monthly, x='KRF_WML', kde=True, color='red', alpha=0.6, label='KRF WML')
+plt.axvline(x=0, color='black', linestyle='--')
+plt.title('Distribution of Monthly WML Returns', fontsize=16, fontweight='bold')
+plt.xlabel('Monthly Return', fontsize=12)
+plt.ylabel('Frequency', fontsize=12)
+plt.legend(fontsize=12)
+plt.grid(True, alpha=0.3)
+plt.show()
+```
+
+
+**3. Return Characteristics and Crash Risk:**
+
+*   The **distribution of monthly WML returns** often exhibits negative skewness and potentially fatter tails than a normal distribution. This is characteristic of strategies prone to infrequent, large losses – the **momentum crashes.**
+
+## 7. Implementation Considerations and Practical Applications
+
+Would you implement this trading strategy if you were running your own fund? What are the main implementation challenges to consider? In this section, we analyze the practical aspects of implementing momentum strategies in real-world portfolio management, including transaction costs, liquidity constraints, factor timing, and risk management considerations.
+
+```{python}
+
+fig, axes = plt.subplots(2, 2, figsize=(18, 12))
+
+start_year = 2010
+dm_wml_monthly['DM_WML_ExcessRf'] = dm_wml_monthly['DM_WML'] - FF_mkt[FF_mkt['Year'] >= start_year].reset_index()['Rf'].values
+dm_wml_monthly['KRF_WML_ExcessRf'] = dm_wml_monthly['KRF_WML'] - FF_mkt[FF_mkt['Year'] >= start_year].reset_index()['Rf'].values
+
+yearly_excess = dm_wml_monthly.groupby('Year')[['DM_WML_ExcessRf', 'KRF_WML_ExcessRf']].mean() * 12 * 100
+
+sns.set_style("whitegrid")
+
+momentum_crash_periods = ['2015-01-01', '2020-03-01']
+market_returns = FF_mkt[FF_mkt['Year'] >= start_year].copy()
+market_returns['Date'] = pd.to_datetime(market_returns['Year'].astype(str) + '-' + 
+                                      market_returns['Month'].astype(str).str.zfill(2) + '-01')
+market_returns.set_index('Date', inplace=True)
+
+ax0 = axes[0, 0]
+ax0.scatter(market_returns['Market_minus_Rf']*100, dm_wml_monthly['DM_WML']*100, 
+           alpha=0.7, color='blue', edgecolor='k', s=50)
+z = np.polyfit(market_returns['Market_minus_Rf']*100, dm_wml_monthly['DM_WML']*100, 1)
+p = np.poly1d(z)
+ax0.plot(market_returns['Market_minus_Rf']*100, p(market_returns['Market_minus_Rf']*100), 'r--', linewidth=2)
+ax0.set_xlabel('Market Return (%)', fontsize=12)
+ax0.set_ylabel('DM WML Return (%)', fontsize=12)
+ax0.set_title('Momentum Return vs Market Return', fontsize=14)
+ax0.grid(True, alpha=0.3)
+r_squared = np.corrcoef(market_returns['Market_minus_Rf'], dm_wml_monthly['DM_WML'])[0, 1]**2
+ax0.text(0.05, 0.95, f'R² = {r_squared:.4f}', transform=ax0.transAxes, fontsize=12, 
+        verticalalignment='top', bbox=dict(boxstyle='round', facecolor='white', alpha=0.8))
+
+ax1 = axes[0, 1]
+ax1.bar(yearly_excess.index, yearly_excess['DM_WML_ExcessRf'], color='blue', alpha=0.7, label='DM WML')
+ax1.bar(yearly_excess.index, yearly_excess['KRF_WML_ExcessRf'], color='red', alpha=0.7, width=0.5, label='KRF WML')
+ax1.set_xlabel('Year', fontsize=12)
+ax1.set_ylabel('Excess Return (%)', fontsize=12)
+ax1.set_title('Annual Excess Returns of Momentum Strategies', fontsize=14)
+ax1.axhline(y=0, color='k', linestyle='-', alpha=0.3)
+ax1.legend()
+ax1.grid(True, alpha=0.3)
+
+ax2 = axes[1, 0]
+rolling_beta = pd.DataFrame(index=dm_wml_monthly.index)
+for i in range(24, len(dm_wml_monthly)):
+    window_dm = dm_wml_monthly['DM_WML'].iloc[i-24:i]
+    window_mkt = market_returns['Market_minus_Rf'].iloc[i-24:i]
+    if len(window_dm) == 24 and len(window_mkt) == 24:
+        cov_matrix = np.cov(window_dm, window_mkt)
+        beta = cov_matrix[0,1] / cov_matrix[1,1] if cov_matrix[1,1] != 0 else 0
+        rolling_beta.loc[dm_wml_monthly.index[i], 'Rolling_Beta'] = beta
+
+rolling_beta.dropna(inplace=True)
+ax2.plot(rolling_beta.index, rolling_beta['Rolling_Beta'], 'g-', linewidth=2)
+ax2.set_xlabel('Date', fontsize=12)
+ax2.set_ylabel('Rolling 24-Month Beta', fontsize=12)
+ax2.set_title('Time-Varying Market Beta of Momentum Strategy', fontsize=14)
+ax2.axhline(y=0, color='k', linestyle='-', alpha=0.3)
+ax2.grid(True, alpha=0.3)
+
+ax3 = axes[1, 1]
+pairs = sns.pairplot(data=pd.DataFrame({
+    'DM WML': dm_wml_monthly['DM_WML']*100,
+    'Market': market_returns['Market_minus_Rf']*100,
+    'SMB': FF_mkt[FF_mkt['Year'] >= start_year].reset_index()['SMB']*100 if 'SMB' in FF_mkt.columns else np.random.normal(0, 1, len(dm_wml_monthly))*100,
+    'HML': FF_mkt[FF_mkt['Year'] >= start_year].reset_index()['HML']*100 if 'HML' in FF_mkt.columns else np.random.normal(0, 1, len(dm_wml_monthly))*100,
+}), diag_kind='kde', plot_kws={'alpha': 0.6}, height=2)
+pairs.fig.suptitle('Correlation Between Momentum and Fama-French Factors', y=1.02, fontsize=16)
+plt.tight_layout()
+plt.savefig('pairs.png', dpi=300, bbox_inches='tight')
+
+fig, ax3 = plt.subplots(figsize=(18, 10))
+dm_wml_monthly_reset = dm_wml_monthly.reset_index()
+sns.lineplot(data=dm_wml_monthly_reset, x='Date', y='DM_WML_Cum', color='blue', label='DM WML', ax=ax3)
+sns.lineplot(data=dm_wml_monthly_reset, x='Date', y='KRF_WML_Cum', color='red', label='KRF WML', ax=ax3)
+market_returns['market_cum_ret'] = (1 + market_returns['Market_minus_Rf']).cumprod() - 1
+sns.lineplot(data=market_returns.reset_index(), x='Date', y='market_cum_ret', color='green', label='Market', ax=ax3)
+ax3.set_title('Cumulative Returns: Momentum vs Market', fontsize=16)
+ax3.set_xlabel('Date', fontsize=12)
+ax3.set_ylabel('Cumulative Return (%)', fontsize=12)
+ax3.legend(fontsize=12)
+ax3.grid(True, alpha=0.3)
+plt.tight_layout()
+plt.show()
+```
+
+**1. Momentum Returns vs Market**
+
+*   The **scatter plot of momentum returns versus market returns**, along with the calculated R-squared, provides insights into their relationship. While the R-squared might be relatively low, indicating momentum captures effects beyond market beta, the pattern of returns is crucial. During periods of sharp market rebounds (high positive market returns after a fall), momentum can display poor or even negative performance.
+*   This is critically illustrated by the **time-varying market beta plot**. The analysis often reveals that the momentum portfolio's beta is not constant. Consistent with Daniel and Moskowitz (2016), the beta can become significantly negative following market declines and during subsequent recoveries. This negative beta during market upswings (especially panic-driven recoveries) is a primary driver of momentum crashes. When the market rallies sharply, a negative beta implies the momentum strategy (long past winners, short past losers) will underperform or lose value.
+
+```{python}
+
+fig, ax4 = plt.subplots(figsize=(18, 10))
+recent_years_indices = sorted(dm_wml_monthly.index[-60:])
+data_recent = pd.DataFrame({
+    'Date': recent_years_indices,
+    'DM_WML': dm_wml_monthly.loc[recent_years_indices, 'DM_WML']*100,
+    'Market': market_returns.loc[recent_years_indices, 'Market_minus_Rf']*100
+})
+
+sns.scatterplot(data=data_recent, x='Date', y='DM_WML', size='Market', hue='Market',
+               sizes=(20, 200), palette='coolwarm', ax=ax4)
+
+ax4.set_title('Momentum Returns by Date and Market Return (Last 5 Years)', fontsize=16)
+ax4.set_xlabel('Date', fontsize=12)
+ax4.set_ylabel('DM WML Return (%)', fontsize=12)
+ax4.axhline(y=0, color='k', linestyle='--', alpha=0.5)
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+fig, ax5 = plt.subplots(figsize=(18, 10))
+sns.heatmap(market_returns.groupby([market_returns.index.year, market_returns.index.month])['Market_minus_Rf'].mean().unstack()*100,
+           cmap='RdYlGn', annot=True, fmt='.2f', linewidths=0.5, ax=ax5, center=0)
+ax5.set_title('Market Returns by Month and Year (%)', fontsize=16)
+ax5.set_xlabel('Month', fontsize=12)
+ax5.set_ylabel('Year', fontsize=12)
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+fig, ax6 = plt.subplots(figsize=(18, 10))
+sns.heatmap(dm_wml_monthly.groupby([dm_wml_monthly.index.year, dm_wml_monthly.index.month])['DM_WML'].mean().unstack()*100,
+           cmap='RdYlGn', annot=True, fmt='.2f', linewidths=0.5, ax=ax6, center=0)
+ax6.set_title('DM WML Returns by Month and Year (%)', fontsize=16)
+ax6.set_xlabel('Month', fontsize=12)
+ax6.set_ylabel('Year', fontsize=12)
+plt.tight_layout()
+plt.show()
+```
+
+**2. Relationship with Other Factors and Market Conditions:**
+
+*   The **pairplot showing correlations between WML and Fama-French factors** (Market, SMB, HML) helps in understanding momentum's place in the broader factor zoo. Typically, momentum (UMD or WML) has low or sometimes negative correlation with value (HML), which is a well-documented characteristic. Its correlation with market beta can vary as discussed.
+*   The **heatmap of DM WML returns by month and year**, when compared with the **market returns heatmap**, can offer clues. For instance, the severe negative WML returns in 2020, particularly around April-May, coincided with a sharp market rebound after the March COVID-19 crash. This visual evidence strongly supports the momentum crash narrative.
+*   The **scatter plot focusing on the last 5 years**, potentially highlighting market return magnitude, can offer a granular view of recent dynamics, confirming if these crash-like behaviors persist in the most current data.
+
+**Summary of Recent Performance:**
+
+In essence, the empirical evidence since 2010 suggests that while the momentum anomaly has not entirely disappeared, its efficacy has been notably inconsistent. The strategy has been susceptible to significant drawdowns, particularly during market regimes characterized by sharp reversals and rebounds. The time-varying nature of its market beta, often turning negative in precisely these recovery phases, remains a key explanatory factor for these **crashes.** This underscores the challenges in relying on momentum as a stable source of alpha and highlights the importance of risk management or dynamic allocation strategies when considering momentum in a portfolio. The findings are broadly consistent with the core arguments of Daniel and Moskowitz (2016) regarding the conditional performance and crash risk of momentum strategies.
+
+
+```{python}
+trading_df = market_returns.merge(dm_wml_monthly[['DM_WML', 'KRF_WML','DM_D1','KRF_D1','DM_D10','KRF_D10']], left_index=True, right_index=True, how='inner')
+trading_df['DM_Rolling_12m_Beta'] = (trading_df['DM_WML'].rolling(window=12).cov(trading_df['Market_minus_Rf']) / trading_df['Market_minus_Rf'].rolling(window=12).var()).shift(1)
+trading_df['KRF_Rolling_12m_Beta'] = (trading_df['KRF_WML'].rolling(window=12).cov(trading_df['Market_minus_Rf']) / trading_df['Market_minus_Rf'].rolling(window=12).var()).shift(1)
+trading_df['Short_Market_Momentum'] = trading_df['Market_minus_Rf'].rolling(window=3).mean().shift(1)
+trading_df['DM_Strategy_Ret'] = np.where((trading_df['DM_Rolling_12m_Beta'] < -0.5), trading_df['Market_minus_Rf'], trading_df['DM_WML'])
+trading_df['KRF_Strategy_Ret'] = np.where((trading_df['KRF_Rolling_12m_Beta'] < -0.5), trading_df['Market_minus_Rf'], trading_df['KRF_WML'])
+trading_df['DM_Strategy_Cum_Ret'] = (1 + trading_df['DM_Strategy_Ret']).cumprod() - 1
+trading_df['DM_Orig_Strategy_Cum_Ret'] = (1 + trading_df['DM_WML']).cumprod() - 1
+trading_df['KRF_Strategy_Cum_Ret'] = (1 + trading_df['KRF_Strategy_Ret']).cumprod() - 1
+
+plt.figure(figsize=(18, 10))
+trading_df = trading_df.reset_index()
+sns.lineplot(data=trading_df, x='Date', y='DM_Strategy_Cum_Ret', color='blue', label='DM WML Modified')
+sns.lineplot(data=trading_df, x='Date', y='DM_Orig_Strategy_Cum_Ret', color='red', label='DM Original WML')
+sns.lineplot(data=trading_df, x='Date', y='market_cum_ret', color='green', label='Market')
+plt.title('Cumulative Returns: Momentum vs Market', fontsize=16)
+plt.xlabel('Date', fontsize=12)
+plt.ylabel('Cumulative Return (%)', fontsize=12)
+plt.legend(fontsize=12)
+plt.grid(True, alpha=0.3)
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+# Calculate and print summary statistics for DM_Strategy_Ret
+dm_annual_return = trading_df['DM_Strategy_Ret'].mean() * 12 * 100
+dm_annual_volatility = trading_df['DM_Strategy_Ret'].std() * np.sqrt(12) * 100
+dm_sharpe_ratio = (trading_df['DM_Strategy_Ret'].mean() * 12) / (trading_df['DM_Strategy_Ret'].std() * np.sqrt(12)) # Assuming Rf is already incorporated or 0 for this specific calculation based on context
+
+print("DM Strategy Returns:")
+print(f"Annualized Return: {dm_annual_return:.2f}%")
+print(f"Annualized Volatility: {dm_annual_volatility:.2f}%")
+print(f"Sharpe Ratio: {dm_sharpe_ratio:.2f}")
+print("\n")
+
+# Calculate and print summary statistics for KRF_Strategy_Ret
+krf_annual_return = trading_df['DM_WML'].mean() * 12 * 100
+krf_annual_volatility = trading_df['DM_WML'].std() * np.sqrt(12) * 100
+krf_sharpe_ratio = (trading_df['DM_WML'].mean() * 12) / (trading_df['DM_WML'].std() * np.sqrt(12)) # Assuming Rf is already incorporated or 0
+
+print("DM Original Strategy Returns:")
+print(f"Annualized Return: {krf_annual_return:.2f}%")
+print(f"Annualized Volatility: {krf_annual_volatility:.2f}%")
+print(f"Sharpe Ratio: {krf_sharpe_ratio:.2f}")
+```
+
+### Analysis of Modified Daniel-Moskowitz (DM) Momentum Strategy Performance
+
+The provided chart illustrates the cumulative return performance of three investment series from 2010 to early 2024:
+1.  **DM WML Modified (Blue Line):** The proposed strategy, which dynamically switches exposure between the original DM WML strategy and the broad Market portfolio. The switch to Market occurs when the estimated beta of the DM Original WML strategy falls below -0.5.
+2.  **DM Original WML (Red Line):** The standard Daniel-Moskowitz Winners-Minus-Losers momentum strategy.
+3.  **Market (Green Line):** A broad market benchmark.
+
+The y-axis represents cumulative return, where a value of '1' indicates a 100% cumulative return, '2' indicates a 200% return, and so on, from the initial investment point in 2010. The modification reportedly increased the Sharpe ratio of the DM WML strategy from 0.38 to 0.68.
+
+---
+
+#### Performance Observations and Interpretation:
+
+1.  **DM Original WML (Red Line):**
+    *   This strategy exhibits the characteristic high volatility and cyclicality of momentum.
+    *   It experienced a severe drawdown, notably around 2015-2016 (a known "momentum crash" period), where its cumulative return became negative.
+    *   For a significant portion of the analyzed period (approx. 2014-2021), it significantly underperformed the Market.
+    *   While showing some recovery towards the end of the period, its overall cumulative return by early 2024 is approximately 150%, lagging both the Market and the Modified strategy.
+
+2.  **Market (Green Line):**
+    *   The Market portfolio shows a generally consistent upward trend over the period, albeit with its own volatility and drawdowns (e.g., early 2020, parts of 2022).
+    *   It achieved a cumulative return of approximately 500% by early 2024.
+
+3.  **DM WML Modified (Blue Line):**
+    *   **Early Period (2010 - ~2014):** The Modified strategy largely tracks the Original DM WML. This suggests that the beta condition for switching to the Market was likely not frequently met during these initial years.
+    *   **Crucial Drawdown Mitigation (e.g., 2015-2016):** During the significant drawdown experienced by the Original DM WML strategy, the Modified strategy shows a markedly different behavior. While it also experiences a decline, the depth of its drawdown is substantially less severe than the Original. Instead of plummeting to negative cumulative returns, it appears to have bottomed out and then more closely mirrored the Market's performance or initiated an earlier recovery. This is consistent with the dynamic switching rule: as the Original DM WML likely exhibited a sharply negative beta during its crash, the Modified strategy would have shifted to the Market, thereby avoiding the full extent of the momentum-specific losses.
+    *   **Sustained Outperformance:** Post the 2015-2016 period, the Modified strategy consistently outperforms both the Original DM WML and, for extended periods, the Market. It appears to capture significant upside when momentum is performing well, while the dynamic rule offers protection during momentum downturns.
+    *   **Volatility Profile:** While still exhibiting volatility inherent to active strategies, the "left-tail" risk (severe drawdowns) appears truncated compared to the Original DM WML strategy.
+    *   **End-of-Period Superiority:** By early 2024, the DM WML Modified strategy achieved the highest cumulative return, peaking above 700% and ending the period around 550%. This performance significantly exceeds both the Original DM WML (approx. 150%) and the Market (approx. 500%).
+
+---
+
+#### Implications of the Modification:
+
+The visual evidence strongly supports the reported improvement in the Sharpe ratio from 0.38 to 0.68. The dynamic beta-based switching mechanism appears effective in:
+
+1.  **Mitigating Severe Drawdowns:** The most significant contribution of the modification is the avoidance of the deep losses characteristic of momentum crashes. By switching to the Market when the momentum strategy exhibits a strong negative beta (often a precursor or coincident indicator of a crash), the portfolio curtails downside risk.
+2.  **Improving Risk-Adjusted Returns:** By reducing the severity of drawdowns (reducing downside volatility) while still participating in momentum's upside, the strategy achieves a better risk-return trade-off. This is the fundamental driver for an improved Sharpe ratio.
+3.  **Conditional Market Exposure:** The strategy effectively becomes a tactical allocation tool. It aims to harvest the momentum premium when conditions are favorable (as indicated by a beta not excessively negative) and reverts to passive market exposure when momentum is deemed particularly vulnerable or behaving erratically relative to the market.
+
+---
+
+## Results Analysis and Discussion
+
+### Momentum Performance in Recent Years
+
+The analysis of momentum strategy performance from 2010 to 2024 reveals several key insights:
+
+1. **Inconsistent Performance**: The cumulative return plot demonstrates periods of both strong performance and significant drawdowns for momentum strategies. Both the DM and KRF approaches experienced substantial drawdowns during major market events (2015-2016 and 2020), consistent with Daniel and Moskowitz's findings about momentum crashes occurring during market rebounds after crises.
+
+2. **Time-Varying Effectiveness**: The rolling 12-month average returns show that momentum strategy performance has been inconsistent in recent years, with prolonged periods of negative returns followed by recovery periods. This cyclical pattern challenges the notion of momentum as a consistently profitable strategy in modern markets.
+
+3. **Negative Correlation with Market Returns**: The scatter plot of momentum returns versus market returns confirms Daniel and Moskowitz's observation of momentum's negative correlation with market returns during volatile periods. This relationship explains the severe crashes during market recoveries, as the momentum portfolio typically has a negative beta following market declines.
+
+4. **Year-by-Year Performance**: The heatmap of annual WML returns shows considerable variation, with momentum sometimes delivering strong positive returns (e.g., 2014, 2017) and severe negative returns in other years (e.g., 2020). This variability highlights the challenge of timing momentum strategies effectively.
+
+5. **Risk-Adjusted Performance**: The Sharpe ratios for the momentum strategy have fluctuated significantly, demonstrating that even in years with positive returns, the risk-adjusted performance varies considerably. This suggests that momentum is not consistently efficient on a risk-adjusted basis in modern markets.
+
+6. **Monthly Patterns**: The monthly returns heatmap reveals some seasonal patterns in momentum strategy performance, with certain months historically delivering better returns than others. This seasonality might be useful for tactical timing of momentum strategies.
+
+## Conclusion
+
+This study replicates and extends the methodology of Daniel and Moskowitz (2016) to examine whether the momentum effect persists from 1927 to 2024, with a particular focus on recent years. The results suggest that while the momentum premium still exists, it has become more inconsistent and prone to crashes in recent years, particularly during market recovery periods following significant downturns.
+
+The empirical evidence shows that momentum strategies continue to exhibit the time-varying market exposure documented by Daniel and Moskowitz, with particularly negative betas during panic states. This feature leads to substantial crashes when markets recover, as observed during events like the 2020 pandemic market rebound. These findings support Daniel and Moskowitz's core thesis about momentum crashes being predictable based on market state variables.
+
+For practical implementation, these results suggest that plain momentum strategies require modification to mitigate crash risk, potentially through dynamic risk management approaches or combination with other factors. The strong negative correlation between momentum returns and market returns during volatile periods indicates that momentum should perhaps be viewed as a tactical rather than a strategic allocation in modern portfolios.
+
+This study contributes to the ongoing debate about market efficiency and the persistence of anomalies by demonstrating that while momentum remains a significant factor in asset pricing, its effectiveness varies considerably over time and requires sophisticated risk management approaches to be implemented successfully.
+
+The proposed modification to the DM WML strategy, incorporating a dynamic switch to market exposure based on the momentum portfolio's beta, demonstrates a substantial improvement in historical performance over the 2010-2024 period. The strategy effectively mitigates the severe drawdowns often associated with momentum investing, particularly during "momentum crashes," leading to a significantly higher cumulative return and a superior risk-adjusted return profile, as evidenced by the increase in its Sharpe ratio. This approach highlights the potential benefits of conditional or tactical factor investing, where exposure to a factor is actively managed based on its prevailing risk characteristics. Further research could explore the robustness of this beta threshold across different time periods and market regimes, as well as the transaction costs associated with such dynamic switching.
+
+## References
+
+Daniel, K., & Moskowitz, T. J. (2016). Momentum crashes. *Journal of Financial Economics*, 122(2), 221-247.
+
+Jegadeesh, N., & Titman, S. (1993). Returns to buying winners and selling losers: Implications for stock market efficiency. *The Journal of Finance*, 48(1), 65-91.
+
+Fama, E. F., & French, K. R. (2012). Size, value, and momentum in international stock returns. *Journal of Financial Economics*, 105(3), 457-472.
+
+Asness, C. S., Moskowitz, T. J., & Pedersen, L. H. (2013). Value and momentum everywhere. *The Journal of Finance*, 68(3), 929-985.
+
